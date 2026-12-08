@@ -133,6 +133,7 @@ class _NotificationWaitState:
     timer: asyncio.TimerHandle | None = None
     allow_early_telemetry_return: bool = True
     pending_id_reads: int = 0
+    processed_payload_count: int = 0
 
 
 class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
@@ -205,6 +206,9 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             normalize_mac(mac_address, uppercase=True),
             normalize_mac(mac_address, uppercase=False),
         )
+        self._storage_ready = False
+        self._filter_dates_save_pending = False
+        self._pending_reset_save_pending = False
 
     def _debug_log_due(self, category: str) -> bool:
         """Return whether a rate-limited debug message may be emitted now.
@@ -375,7 +379,11 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         for key, val in data.items():
             if not isinstance(key, str) or not isinstance(val, str):
                 continue
-            if is_valid_filter_key(key) and dt_util.parse_datetime(val) is not None:
+            if (
+                is_valid_filter_key(key)
+                and filter_key_to_index(key) < MAX_FILTER_STAGES
+                and dt_util.parse_datetime(val) is not None
+            ):
                 entries.append((key, val))
         return entries
 
@@ -394,7 +402,9 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             if key not in resolved:
                 resolved[key] = val
 
-        needs_save = len(resolved) != len(stored_dict)
+        needs_save = stored is not None and (
+            not isinstance(stored, dict) or len(resolved) != len(stored_dict)
+        )
         return resolved, needs_save
 
     def _async_register_bluetooth_callbacks(self, address: str) -> None:
@@ -442,12 +452,22 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                 )
 
     async def async_shutdown(self) -> None:
-        """Cancel pending diagnostics and shut down the coordinator."""
+        """Cancel pending diagnostics, flush storage, and shut down the coordinator."""
         if self._unknown_payload_flush_handle is not None:
             self._unknown_payload_flush_handle.cancel()
             self._unknown_payload_flush_handle = None
         self._pending_unknown_payload_fields.clear()
+
+        # Stop new updates and wait for any in-flight refresh before flushing,
+        # so it cannot schedule another delayed write afterward.
         await super().async_shutdown()
+        async with self._debounced_refresh.async_lock():
+            if not self._storage_ready:
+                return
+            if self._filter_dates_save_pending:
+                await self._async_save_filter_tracking()
+            if self._pending_reset_save_pending:
+                await self._async_save_pending_resets()
 
     async def async_setup(self) -> None:
         """Restore filter tracking state and register Bluetooth signal tracking.
@@ -477,6 +497,8 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         if isinstance(stored_pending_resets, dict):
             for key, stored_value in stored_pending_resets.items():
                 if not isinstance(key, str) or not is_valid_filter_key(key):
+                    continue
+                if filter_key_to_index(key) >= MAX_FILTER_STAGES:
                     continue
                 parsed_entry = self._parse_pending_reset_storage_entry(stored_value)
                 if parsed_entry is None:
@@ -533,9 +555,12 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
 
         if stored_pending_resets is not None and valid_pending_resets != stored_pending_resets:
             await self._pending_reset_store.async_save(valid_pending_resets)
+            self._pending_reset_save_pending = False
 
         if needs_save:
             await self._store.async_save(self.data.filter_reset_dates)
+            self._filter_dates_save_pending = False
+        self._storage_ready = True
         self.async_update_listeners()
 
     def get_known_filter_keys(self) -> list[str]:
@@ -561,6 +586,24 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             if index < MAX_FILTER_STAGES:
                 supported_keys.add(key)
         return sorted(supported_keys, key=_sort_key)
+
+    def get_pending_reset_diagnostics(self) -> dict[str, dict[str, object]]:
+        """Return a read-only summary of pending filter resets.
+
+        Returns:
+            Pending reset state keyed by filter stage.
+        """
+        return {
+            key: {
+                "generation": pending.generation,
+                "mismatch_count": pending.mismatch_count,
+                "missing_telemetry_polls": pending.missing_telemetry_polls,
+                "lifetime_hours": pending.lifetime_hours,
+                "baseline_hours": pending.baseline_hours,
+                "runtime_reset_applied": pending.runtime_reset_applied,
+            }
+            for key, pending in self._pending_filter_resets.items()
+        }
 
     @staticmethod
     def _parse_pending_reset_storage_entry(
@@ -615,7 +658,21 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
 
     async def _async_save_filter_tracking(self) -> None:
         """Persist filter installation dates."""
-        await self._store.async_save(self.data.filter_reset_dates)
+        self._filter_dates_save_pending = False
+        try:
+            await self._store.async_save(self.data.filter_reset_dates)
+        except BaseException:
+            self._filter_dates_save_pending = True
+            raise
+
+    async def _async_save_pending_resets(self) -> None:
+        """Persist pending resets, preserving changes made during the write."""
+        self._pending_reset_save_pending = False
+        try:
+            await self._pending_reset_store.async_save(self._get_pending_reset_storage())
+        except BaseException:
+            self._pending_reset_save_pending = True
+            raise
 
     def get_filter_name(self, filter_stage: KarofiFilter | str) -> str | None:
         """Get dynamic filter name if provided by device telemetry.
@@ -979,7 +1036,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
     ) -> None:
         """Log command-characteristic notifications received during a reset."""
         _LOGGER.debug(
-            "Reset characteristic notification from %s via %s (%d bytes, hex=%s, text=%s)",
+            "Reset characteristic notification from %s via %s (%d bytes, hex=%s, text=%r)",
             self.masked_mac,
             characteristic.uuid,
             len(data),
@@ -1038,7 +1095,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         # one recoverable record. If the process stops before the date cache is
         # written, startup can still restore both values and keep the reset
         # confirmation window while the device reports its old hours.
-        await self._pending_reset_store.async_save(self._get_pending_reset_storage())
+        await self._async_save_pending_resets()
         await self._async_save_filter_tracking()
         self.async_set_updated_data(self.data)
 
@@ -1446,7 +1503,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                         getattr(target, "uuid", target),
                         not response_mode,
                     )
-                except (BleakError, OSError) as fallback_err:
+                except (BleakError, OSError, TypeError) as fallback_err:
                     _LOGGER.debug(
                         "BLE write chunk %d/%d to %s with response=%s also failed: %s",
                         chunk_index,
@@ -1608,6 +1665,18 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         )
 
     @staticmethod
+    def _is_plausible_notified_char_id(target_id: str) -> bool:
+        """Return whether an ID looks like a GATT characteristic UUID fragment.
+
+        Args:
+            target_id: Lowercase ID text from the device payload.
+
+        Returns:
+            True when the ID is non-empty and contains only UUID characters.
+        """
+        return len(target_id) >= 2 and all(char in "0123456789abcdef-" for char in target_id)
+
+    @staticmethod
     def _resolve_notified_char(
         client: BleakClientWithServiceCache,
         target_id: str,
@@ -1623,6 +1692,10 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         Returns:
             Resolved BleakGATTCharacteristic or default target.
         """
+        normalized_id = target_id.strip().lower()
+        if not KarofiDataCoordinator._is_plausible_notified_char_id(normalized_id):
+            return default_target
+
         services = getattr(client, "services", None)
         if isinstance(services, BleakGATTServiceCollection):
             service = services.get_service(KarofiCharacteristic.SERVICE) or services.get_service(
@@ -1630,7 +1703,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             )
             if service is not None:
                 for ch in service.characteristics:
-                    if target_id in ch.uuid.lower():
+                    if normalized_id in ch.uuid.lower():
                         return ch
         return default_target
 
@@ -1642,22 +1715,53 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         bg_tasks: set[asyncio.Task[None]],
         read_func: Callable[[BleakGATTCharacteristic | str], Coroutine[object, object, None]],
         wait_state: _NotificationWaitState | None = None,
+        received_packets: list[bytearray] | None = None,
     ) -> None:
-        """Check if notification data contains an ID key and schedule a read task.
+        """Schedule reads for every ID-pointer frame in a notification stream.
+
+        ID pointers must be detected in the reassembled notification stream, not
+        only in the newest packet. Devices may concatenate several JSON frames in
+        one notification or split a single frame across BLE packets.
 
         Args:
             client: Connected Bleak client instance.
-            data: Raw notification bytes.
+            data: Raw notification bytes from the newest packet.
             default_target: Fallback read characteristic target.
             bg_tasks: Active background task set tracking spawned tasks.
             read_func: Async read callback to execute.
             wait_state: Optional notification wait state used to defer the
                 filter-telemetry grace timer until the read completes.
+            received_packets: All packets received for the current subscription.
+                When provided, the accumulated stream is inspected so split ID
+                frames are detected. Frames already processed are skipped, while
+                the newest packet is always treated as a fresh device pointer.
         """
-        payload = self._parse_json_payload(data)
-        if payload is not None and MakiposPayloadKey.ID in payload:
-            target_id = str(payload[MakiposPayloadKey.ID]).lower()
+        if received_packets:
+            payloads = self._extract_all_payload_dicts(bytearray(b"".join(received_packets)))
+            start_index = wait_state.processed_payload_count if wait_state is not None else 0
+            # Process only frames past the watermark; newest packet is fresh.
+            new_payloads = payloads[start_index:]
+            if wait_state is not None:
+                wait_state.processed_payload_count = len(payloads)
+        else:
+            new_payloads = []
+
+        current_payloads = self._extract_all_payload_dicts(data)
+        new_payloads.extend(current_payloads)
+
+        seen_targets: set[str] = set()
+        for payload in new_payloads:
+            raw_id = payload.get(MakiposPayloadKey.ID)
+            if raw_id is None:
+                continue
+            target_id = str(raw_id).strip().lower()
+            if not target_id:
+                continue
             resolved = self._resolve_notified_char(client, target_id, default_target)
+            target_key = getattr(resolved, "uuid", str(resolved)).lower()
+            if target_key in seen_targets:
+                continue
+            seen_targets.add(target_key)
             _LOGGER.debug(
                 "Device %s notified characteristic update for ID: %s; scheduling read of %s",
                 self.masked_mac,
@@ -1825,6 +1929,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                 client, char, received_packets, notify_future, wait_state
             ),
             wait_state,
+            received_packets=received_packets,
         )
 
     def _resolve_notification_telemetry(self, wait_state: _NotificationWaitState) -> None:
@@ -2100,7 +2205,12 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             self._telemetry_char_uuids.clear()
 
         cached_uuids = {uuid.lower() for uuid in self._telemetry_char_uuids}
-        cached_chars = [char for char in data_chars if char.uuid.lower() in cached_uuids]
+        chars_by_uuid = {char.uuid.lower(): char for char in data_chars}
+        cached_chars = [
+            chars_by_uuid[uuid]
+            for uuid in self._telemetry_char_uuids
+            if uuid.lower() in chars_by_uuid
+        ]
         if self._telemetry_char_uuids and not cached_chars:
             self._telemetry_char_uuids.clear()
 
@@ -3094,6 +3204,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
     def _clear_pending_reset(self, key: str) -> None:
         """Remove a pending reset and schedule persistence."""
         self._pending_filter_resets.pop(key, None)
+        self._pending_reset_save_pending = True
         self._pending_reset_store.async_delay_save(self._get_pending_reset_storage, 1)
 
     def _advance_pending_reset(
@@ -3544,9 +3655,9 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                 telemetry_generation=telemetry_generation,
             )
 
-        has_dynamic_telemetry = any(value is not None for value in (ltime_list or ())) or any(
-            value is not None for value in (rtr_list or ())
-        )
+        has_dynamic_telemetry = any(
+            value is not None for value in (ltime_list or ())[:filter_count]
+        ) or any(value is not None for value in (rtr_list or ())[:filter_count])
         if filter_count and has_dynamic_telemetry:
             self.data.filters_last_seen = dt_util.utcnow()
         return True
@@ -3948,6 +4059,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         if filters_updated and self.data.filter_reset_dates != reset_dates_snapshot:
             with contextlib.suppress(RuntimeError, AttributeError):
                 self._store.async_delay_save(lambda: self.data.filter_reset_dates, 10)
+                self._filter_dates_save_pending = True
 
     async def _async_update_data(self) -> KarofiData:
         """Query BLE data via ESPHome or local Bluetooth proxy.
@@ -3998,11 +4110,18 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                 raw_bytes = await self._read_tds_characteristic(client, deadline=ble_timeout.when())
                 self._process_tds_payload(raw_bytes, telemetry_generation)
         except TimeoutError:
-            _LOGGER.warning(
-                "Timed out after %ss connecting or reading Karofi device %s",
-                BLE_TIMEOUT_SECONDS,
-                self.masked_mac,
-            )
+            if self.data.connected:
+                _LOGGER.warning(
+                    "Timed out after %ss connecting or reading Karofi device %s",
+                    BLE_TIMEOUT_SECONDS,
+                    self.masked_mac,
+                )
+            else:
+                _LOGGER.debug(
+                    "Timed out after %ss connecting or reading Karofi device %s",
+                    BLE_TIMEOUT_SECONDS,
+                    self.masked_mac,
+                )
             self.data.connected = False
         except (BleakError, OSError) as err:
             if self.data.connected:

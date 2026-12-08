@@ -1,5 +1,7 @@
 """The Karofi component."""
 
+import logging
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant
@@ -14,6 +16,8 @@ from .const import (
 )
 from .coordinator import KarofiDataCoordinator
 from .util import normalize_mac
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
@@ -39,7 +43,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_setup()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        # Drop the coordinator even if platform cleanup fails; a retry would
+        # otherwise replace it while surviving entities still reference it.
+        try:
+            unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        except Exception:
+            _LOGGER.exception(
+                "Failed to unload Karofi platforms after setup failure for entry %s",
+                entry.entry_id,
+            )
+        else:
+            if not unloaded:
+                _LOGGER.error(
+                    "Failed to unload Karofi platforms after setup failure for entry %s",
+                    entry.entry_id,
+                )
+        finally:
+            hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        raise
 
     entry.async_create_background_task(
         hass,

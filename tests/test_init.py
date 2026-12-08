@@ -16,7 +16,7 @@ from custom_components.karofi.const import (
     STORAGE_VERSION,
     WaterQuality,
 )
-from custom_components.karofi.models import KarofiData
+from custom_components.karofi.models import KarofiData, PendingFilterReset
 from tests.ha_test_harness import MockConfigEntry
 
 
@@ -63,6 +63,10 @@ async def test_setup_and_unload_entry(
         await hass.async_block_till_done()
 
         assert mock_config_entry.entry_id not in hass.data[DOMAIN]
+        assert f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}" not in hass_storage
+        assert (
+            f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}_{PENDING_RESET_STORAGE_SUFFIX}"
+        ) not in hass_storage
 
 
 async def test_remove_entry(
@@ -271,3 +275,179 @@ async def test_unload_entry_failure(
             unload_result = await hass.config_entries.async_unload(mock_config_entry.entry_id)
             assert unload_result is False
             assert mock_config_entry.entry_id in hass.data[DOMAIN]
+
+
+async def test_setup_entry_cleans_up_when_platform_setup_fails(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Remove coordinator state when platform forwarding fails.
+
+    Args:
+        hass: Home Assistant test instance.
+        mock_config_entry: Fixture providing mock config entry.
+    """
+    mock_config_entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_refresh",
+            new_callable=AsyncMock,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(side_effect=RuntimeError("platform setup failed")),
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            AsyncMock(return_value=True),
+        ),
+    ):
+        result = await hass.config_entries.async_setup(mock_config_entry.entry_id)
+
+    assert result is False
+    assert mock_config_entry.entry_id not in hass.data.get(DOMAIN, {})
+
+
+async def test_setup_entry_removes_coordinator_when_platform_cleanup_fails(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Drop coordinator state even when platform cleanup cannot complete.
+
+    Args:
+        hass: Home Assistant test instance.
+        mock_config_entry: Fixture providing mock config entry.
+        caplog: Fixture capturing log messages.
+    """
+    mock_config_entry.add_to_hass(hass)
+    caplog.set_level(logging.ERROR, logger="custom_components.karofi")
+
+    with (
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_refresh",
+            new_callable=AsyncMock,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(side_effect=RuntimeError("platform setup failed")),
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            AsyncMock(side_effect=RuntimeError("platform cleanup failed")),
+        ),
+    ):
+        result = await hass.config_entries.async_setup(mock_config_entry.entry_id)
+
+    assert result is False
+    assert mock_config_entry.entry_id not in hass.data.get(DOMAIN, {})
+    assert "Failed to unload Karofi platforms after setup failure" in caplog.text
+
+
+async def test_setup_entry_removes_coordinator_when_platform_cleanup_returns_false(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Drop coordinator state when platform cleanup reports failure.
+
+    Args:
+        hass: Home Assistant test instance.
+        mock_config_entry: Fixture providing mock config entry.
+        caplog: Fixture capturing log messages.
+    """
+    mock_config_entry.add_to_hass(hass)
+    caplog.set_level(logging.ERROR, logger="custom_components.karofi")
+
+    with (
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_refresh",
+            new_callable=AsyncMock,
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(side_effect=RuntimeError("platform setup failed")),
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            AsyncMock(return_value=False),
+        ),
+    ):
+        result = await hass.config_entries.async_setup(mock_config_entry.entry_id)
+
+    assert result is False
+    assert mock_config_entry.entry_id not in hass.data.get(DOMAIN, {})
+    assert "Failed to unload Karofi platforms after setup failure" in caplog.text
+
+
+async def test_unload_entry_flushes_pending_delayed_saves(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Flush delayed storage writes before a config entry is removed.
+
+    Args:
+        hass: Home Assistant test instance.
+        mock_config_entry: Fixture providing mock config entry.
+        hass_storage: Fixture providing mock storage from test harness.
+    """
+    mock_config_entry.add_to_hass(hass)
+    storage_key = f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}"
+    pending_storage_key = f"{storage_key}_{PENDING_RESET_STORAGE_SUFFIX}"
+
+    with (
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "custom_components.karofi.coordinator.KarofiDataCoordinator.async_refresh",
+            new_callable=AsyncMock,
+        ),
+    ):
+        result = await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        assert result is True
+        await hass.async_block_till_done()
+
+        coordinator = hass.data[DOMAIN][mock_config_entry.entry_id]
+        coordinator._storage_ready = True
+        coordinator._process_tds_payload(b'{"iro_lTime":[4320]}')
+        assert getattr(coordinator._store, "_delay_handle", None) is not None
+        coordinator._pending_filter_resets["filter_1"] = PendingFilterReset(generation=0)
+        coordinator._clear_pending_reset("filter_1")
+        assert getattr(coordinator._pending_reset_store, "_delay_handle", None) is not None
+
+        unload_result = await hass.config_entries.async_unload(mock_config_entry.entry_id)
+        assert unload_result is True
+        await hass.async_block_till_done()
+
+    assert getattr(coordinator._store, "_delay_handle", None) is None
+    assert getattr(coordinator._pending_reset_store, "_delay_handle", None) is None
+    assert coordinator._filter_dates_save_pending is False
+    assert coordinator._pending_reset_save_pending is False
+    assert "filter_1" in hass_storage[storage_key]["data"]
+    assert hass_storage[pending_storage_key]["data"] == {}
+
+    await async_remove_entry(hass, mock_config_entry)
+    assert storage_key not in hass_storage
+    assert pending_storage_key not in hass_storage

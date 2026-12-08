@@ -52,6 +52,7 @@ from custom_components.karofi.coordinator import (
     RESET_CONFIRMATION_POLLS,
     KarofiDataCoordinator,
     _NotificationWaitState,
+    _StoredPendingReset,
 )
 from custom_components.karofi.models import (
     KarofiData,
@@ -319,6 +320,14 @@ async def test_coordinator_setup_recovers_pending_reset_date_from_pending_store(
                 "filter_5": 4320,
             },
             {"filter_5": 4320},
+        ),
+        (
+            {
+                "filter_16": 4320,
+                "filter_17": 4320,
+                "filter_99": 4320,
+            },
+            {"filter_16": 4320},
         ),
         (["filter_1", 4320], {}),
     ],
@@ -1624,6 +1633,16 @@ async def test_coordinator_write_command_with_fallback() -> None:
     )
     assert res_os_fail is False
 
+    # 7. TypeError from both response modes is treated as a failed write
+    mock_client.write_gatt_char.side_effect = [
+        TypeError("unsupported response mode"),
+        TypeError("unsupported response mode"),
+    ]
+    res_type_fail = await KarofiDataCoordinator._write_command_with_fallback(
+        mock_client, mock_char, b"\x01test\x04"
+    )
+    assert res_type_fail is False
+
 
 async def test_coordinator_read_characteristic_safe() -> None:
     """Test _read_characteristic_safe returns bytearray or handles BleakError and OSError."""
@@ -1691,6 +1710,186 @@ async def test_coordinator_subscribe_tds_notification_start_notify_failure(
         mock_client, target="0000ac02-0000-1000-8000-00805f9b34fb"
     )
     assert result == bytearray()
+
+
+async def test_coordinator_schedules_id_read_from_concatenated_frames(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Schedule an ID read when the pointer shares a packet with other frames.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    read_func = AsyncMock()
+    bg_tasks: set[asyncio.Task[None]] = set()
+    notify_future: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
+    wait_state = _NotificationWaitState(notify_future=notify_future)
+
+    coordinator._check_and_schedule_id_read(
+        MagicMock(),
+        bytearray(b'{"et":"NP"}{"id":"ac03"}'),
+        "default_read",
+        bg_tasks,
+        read_func,
+        wait_state,
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    read_func.assert_awaited_once_with("default_read")
+    notify_future.cancel()
+
+
+async def test_coordinator_schedules_id_read_from_split_frame(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Schedule an ID read when a split ID frame completes in the stream.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    read_func = AsyncMock()
+    bg_tasks: set[asyncio.Task[None]] = set()
+    notify_future: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
+    wait_state = _NotificationWaitState(notify_future=notify_future)
+    packets = [
+        bytearray(b'{"et":"NP"}{"id":"ac'),
+        bytearray(b'03"}'),
+    ]
+
+    coordinator._check_and_schedule_id_read(
+        MagicMock(),
+        packets[-1],
+        "default_read",
+        bg_tasks,
+        read_func,
+        wait_state,
+        received_packets=packets,
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    read_func.assert_awaited_once_with("default_read")
+    notify_future.cancel()
+
+
+async def test_coordinator_schedules_each_id_target_once_per_wait(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Do not repeatedly read the same characteristic during one notification wait.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    read_func = AsyncMock()
+    bg_tasks: set[asyncio.Task[None]] = set()
+    notify_future: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
+    wait_state = _NotificationWaitState(notify_future=notify_future)
+    id_packet = bytearray(b'{"id":"ac03"}')
+    follow_up_packet = bytearray(b'{"et":"NP"}')
+    packets = [id_packet, follow_up_packet]
+
+    coordinator._check_and_schedule_id_read(
+        MagicMock(),
+        follow_up_packet,
+        "default_read",
+        bg_tasks,
+        read_func,
+        wait_state,
+        received_packets=packets,
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    coordinator._check_and_schedule_id_read(
+        MagicMock(),
+        follow_up_packet,
+        "default_read",
+        bg_tasks,
+        read_func,
+        wait_state,
+        received_packets=packets,
+    )
+    await asyncio.sleep(0)
+
+    assert read_func.await_count == 1
+    notify_future.cancel()
+
+
+async def test_coordinator_reschedules_id_repeated_in_new_packet(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Treat a repeated ID in a new packet as a fresh device pointer.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    read_func = AsyncMock()
+    bg_tasks: set[asyncio.Task[None]] = set()
+    notify_future: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
+    wait_state = _NotificationWaitState(notify_future=notify_future)
+    packets = [bytearray(b'{"id":"ac03"}')]
+
+    for _ in range(2):
+        coordinator._check_and_schedule_id_read(
+            MagicMock(),
+            packets[0],
+            "default_read",
+            bg_tasks,
+            read_func,
+            wait_state,
+            received_packets=packets,
+        )
+        await asyncio.sleep(0)
+
+    assert read_func.await_count == 2
+    notify_future.cancel()
+
+
+async def test_coordinator_handle_notify_packet_schedules_concatenated_id_read(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Wire accumulated packets into ID-pointer detection.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    notify_future: asyncio.Future[bytearray] = asyncio.get_running_loop().create_future()
+    wait_state = _NotificationWaitState(notify_future=notify_future)
+    bg_tasks: set[asyncio.Task[None]] = set()
+    received_packets: list[bytearray] = []
+
+    with patch.object(coordinator, "_async_read_char_on_id_notify", AsyncMock()) as read_func:
+        coordinator._handle_notify_packet(
+            MagicMock(),
+            bytearray(b'{"et":"NP"}{"id":"ac03"}'),
+            "notify_target",
+            "read_target",
+            received_packets,
+            notify_future,
+            bg_tasks,
+            wait_state,
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    read_func.assert_awaited_once()
+    notify_future.cancel()
+
+
+def test_coordinator_rejects_implausible_notified_char_id() -> None:
+    """Reject empty and non-UUID ID fragments instead of matching any UUID."""
+    assert KarofiDataCoordinator._is_plausible_notified_char_id("ac03")
+    assert not KarofiDataCoordinator._is_plausible_notified_char_id("")
+    assert not KarofiDataCoordinator._is_plausible_notified_char_id("2")
+    assert not KarofiDataCoordinator._is_plausible_notified_char_id("zz")
+    assert (
+        KarofiDataCoordinator._resolve_notified_char(MagicMock(), "", "default_target")
+        == "default_target"
+    )
+    assert (
+        KarofiDataCoordinator._resolve_notified_char(MagicMock(), "2", "default_target")
+        == "default_target"
+    )
 
 
 async def test_coordinator_read_tds_characteristic_post_cmd_read(
@@ -2351,6 +2550,34 @@ async def test_coordinator_update_data_timeout_handled(
         assert data.connected is False
 
 
+async def test_coordinator_timeout_warning_is_emitted_once_per_outage(
+    coordinator: KarofiDataCoordinator,
+    mock_ble_device: BLEDevice,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warn on the first timeout and keep repeat failures at debug level.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+        mock_ble_device: Fixture providing mock BLEDevice.
+        caplog: Fixture capturing log messages.
+    """
+    caplog.set_level(logging.WARNING, logger="custom_components.karofi.coordinator")
+    coordinator.data.connected = True
+
+    with (
+        patch.object(coordinator, "_get_ble_device", return_value=mock_ble_device),
+        patch(
+            "custom_components.karofi.coordinator.establish_connection",
+            side_effect=TimeoutError("BLE connection timeout"),
+        ),
+    ):
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+    assert caplog.text.count("Timed out after") == 1
+
+
 def test_coordinator_get_ble_device_discovered_service_info_fallback(
     coordinator: KarofiDataCoordinator,
     mock_ble_device: BLEDevice,
@@ -2601,6 +2828,48 @@ async def test_coordinator_shutdown_cancels_pending_unknown_payload_flush(
         await asyncio.sleep(0.2)
 
     assert "second_unknown=2" not in caplog.text
+
+
+async def test_coordinator_shutdown_serializes_in_flight_refresh_before_flush(
+    coordinator: KarofiDataCoordinator,
+    mock_config_entry: MockConfigEntry,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Flush delayed writes only after an in-flight refresh has finished.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+        mock_config_entry: Fixture providing mock config entry.
+        hass_storage: Fixture providing mock storage from test harness.
+    """
+    coordinator._storage_ready = True
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+
+    async def _slow_update() -> KarofiData:
+        """Wait until the test releases the refresh, then update filter data."""
+        refresh_started.set()
+        await release_refresh.wait()
+        coordinator._process_tds_payload(b'{"iro_lTime":[4320]}')
+        return coordinator.data
+
+    with patch.object(coordinator, "_async_update_data", new=_slow_update):
+        refresh_task = asyncio.create_task(coordinator.async_refresh())
+        await refresh_started.wait()
+
+        shutdown_task = asyncio.create_task(coordinator.async_shutdown())
+        await asyncio.sleep(0)
+        assert not shutdown_task.done()
+
+        release_refresh.set()
+        await refresh_task
+        await shutdown_task
+
+    storage_key = f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}"
+    assert coordinator._filter_dates_save_pending is False
+    assert getattr(coordinator._store, "_delay_handle", None) is None
+    assert hass_storage[storage_key]["data"] == coordinator.data.filter_reset_dates
+    assert coordinator.data.filter_reset_dates
 
 
 async def test_coordinator_id_notify_read_logs_assembled_unknown_fields(
@@ -2915,14 +3184,26 @@ def test_coordinator_resolve_initial_dates_legacy_keys_filtered(
         "filter_ro": "2026-01-01T00:00:00",
         "filter_1": "2026-01-01T00:00:00",
         "filter_mineral": "2026-01-01T00:00:00",
+        "filter_17": "2026-01-01T00:00:00",
+        "filter_99": "2026-01-01T00:00:00",
         "unsupported_key": "2026-01-01T00:00:00",
     }
     resolved, needs_save = coordinator._resolve_initial_dates(stored)
     assert resolved == {"filter_1": "2026-01-01T00:00:00"}
     assert "filter_ro" not in resolved
     assert "filter_mineral" not in resolved
+    assert "filter_17" not in resolved
+    assert "filter_99" not in resolved
     assert "unsupported_key" not in resolved
     assert needs_save is True
+
+    corrupt, corrupt_needs_save = coordinator._resolve_initial_dates(["corrupt"])
+    assert corrupt == {}
+    assert corrupt_needs_save is True
+
+    missing, missing_needs_save = coordinator._resolve_initial_dates(None)
+    assert missing == {}
+    assert missing_needs_save is False
 
 
 def test_coordinator_process_tds_payload_delays_save(coordinator: KarofiDataCoordinator) -> None:
@@ -2993,6 +3274,32 @@ async def test_coordinator_reset_filter_unconfirmed_reverts_to_device_telemetry(
     assert "reverting to device telemetry" in caplog.text
     assert caplog.text.count("Filter reset telemetry for filter_1") == 3
     assert "confirmation poll=4/3" not in caplog.text
+
+
+async def test_shutdown_flushes_confirmation_received_during_reset_save(
+    coordinator: KarofiDataCoordinator,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Persist confirmation even when it arrives before the reset save returns."""
+    coordinator._storage_ready = True
+    store = coordinator._pending_reset_store
+    save = store.async_save
+
+    async def save_then_confirm(data: dict[str, _StoredPendingReset]) -> None:
+        """Deliver newer telemetry before returning to the reset caller."""
+        await save(data)
+        coordinator._process_tds_payload(b'{"iro_lTime":[8640],"iro_hsd":[8640]}', 2)
+
+    coordinator._process_tds_payload(b'{"iro_lTime":[1200],"iro_hsd":[8640]}', 1)
+    with (
+        patch.object(coordinator, "_async_send_reset_command", AsyncMock(return_value=True)),
+        patch.object(store, "async_save", side_effect=save_then_confirm),
+    ):
+        await coordinator.async_reset_filter("filter_1")
+
+    assert "filter_1" in hass_storage[store.key]["data"]
+    await coordinator.async_shutdown()
+    assert hass_storage[store.key]["data"] == {}
 
 
 async def test_coordinator_reset_confirms_against_rated_lifetime_hours(
@@ -3999,6 +4306,20 @@ def test_coordinator_caps_unknown_filter_stage_counts(
     assert len(coordinator.get_known_filter_keys()) == MAX_FILTER_STAGES
 
 
+def test_coordinator_out_of_range_telemetry_does_not_refresh_freshness(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Ignore dynamic values beyond the supported stage cap when tracking freshness.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    payload = json.dumps({"iro_lTime": [None] * MAX_FILTER_STAGES + [4320]}).encode()
+    coordinator._process_tds_payload(payload)
+
+    assert coordinator.data.filters_last_seen is None
+
+
 async def test_coordinator_serializes_poll_and_reset_sessions(
     coordinator: KarofiDataCoordinator,
 ) -> None:
@@ -4125,6 +4446,25 @@ async def test_coordinator_scan_uses_cached_telemetry_characteristics(
         status_char.uuid,
     }
     assert coordinator._polls_since_full_scan == 0
+
+
+def test_coordinator_prepare_scan_phases_preserves_cache_order(
+    coordinator: KarofiDataCoordinator,
+) -> None:
+    """Read cached telemetry characteristics in most-recently-used order.
+
+    Args:
+        coordinator: Fixture providing KarofiDataCoordinator.
+    """
+    first = _mock_characteristic("0000ac04-0000-1000-8000-00805f9b34fb", ["read"])
+    second = _mock_characteristic("0000ac05-0000-1000-8000-00805f9b34fb", ["read"])
+    coordinator._telemetry_char_uuids = [second.uuid, first.uuid]
+
+    phases, full_scan, used_cache = coordinator._prepare_scan_phases([first, second])
+
+    assert phases[0] == [second, first]
+    assert full_scan is False
+    assert used_cache is True
 
 
 async def test_coordinator_scan_retries_characteristic_after_failed_read(

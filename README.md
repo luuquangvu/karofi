@@ -253,7 +253,7 @@ automation:
 
 - **Home Assistant**: `2026.10.0` or newer.
 - **Bluetooth**: Local Bluetooth adapter or [ESPHome Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) / Shelly Bluetooth Gateway.
-- **Python**: `>= 3.14` (Managed automatically by Home Assistant).
+- **Python**: `>= 3.14.2` (Managed automatically by Home Assistant).
 
 ---
 
