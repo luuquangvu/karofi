@@ -253,7 +253,7 @@ automation:
 
 - **Home Assistant**: Phiên bản `2026.10.0` trở lên.
 - **Bluetooth**: Bộ điều hợp Bluetooth cục bộ hoặc bộ chuyển tiếp [ESPHome Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) / Shelly Bluetooth Gateway.
-- **Python**: `>= 3.14` (Được Home Assistant quản lý tự động).
+- **Python**: `>= 3.14.2` (Được Home Assistant quản lý tự động).
 
 ---
 

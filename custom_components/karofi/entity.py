@@ -25,7 +25,6 @@ class KarofiBaseEntity(BaseCoordinatorEntity[KarofiDataCoordinator]):
             entry: Integration config entry.
         """
         super().__init__(coordinator)
-        self._entry = entry
         self._mac: str = normalize_mac(str(entry.data[CONF_MAC]), uppercase=False)
         # Home Assistant only normalizes CONNECTION_NETWORK_MAC in the device
         # registry. Bluetooth connections must use the scanner address format,

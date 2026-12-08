@@ -184,3 +184,36 @@ def test_latest_matched_pair_surfaces_unusable_harness_metadata(
         ),
     ):
         validate_compatibility._get_latest_matched_pair()
+
+
+def test_published_versions_descending_orders_and_filters_releases() -> None:
+    """Sort PEP 440 versions and skip releases without artifacts."""
+    payload = {
+        "releases": {
+            "0.13.99": [{"filename": "old.whl"}],
+            "0.13.100": [{"filename": "new.whl"}],
+            "0.14.0": [],
+            "invalid": [{"filename": "invalid.whl"}],
+        }
+    }
+
+    assert validate_compatibility._published_versions_descending(payload, "pkg") == [
+        "0.13.100",
+        "0.13.99",
+    ]
+
+
+def test_published_versions_descending_requires_published_releases() -> None:
+    """Reject metadata with no published artifacts."""
+    with pytest.raises(validate_compatibility.NoPublishedReleasesError):
+        validate_compatibility._published_versions_descending(
+            {"releases": {"1.0.0": []}},
+            "pkg",
+        )
+
+
+def test_validate_package_name_rejects_unexpected_characters() -> None:
+    """Reject package names containing command or path characters."""
+    with pytest.raises(ValueError, match="Invalid pkg value"):
+        validate_compatibility._validate_package_name("pkg", "bad;name")
+    assert validate_compatibility._validate_package_name("pkg", "bleak") == "bleak"
