@@ -476,8 +476,8 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         self._pending_unknown_payload_fields.clear()
         # A poll may need Core to cancel it after platform unload. Drain only
         # the reset that acquired the BLE session, never a waiter behind a poll.
-        async with self._reset_lock:
-            pass
+        await self._reset_lock.acquire()
+        self._reset_lock.release()
 
     async def async_shutdown(self) -> None:
         """Cancel pending diagnostics, flush storage, and shut down the coordinator."""

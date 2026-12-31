@@ -69,9 +69,9 @@ async def test_setup_and_unload_entry(
 
         unload_result = await hass.config_entries.async_unload(mock_config_entry.entry_id)
         assert unload_result is True
-        await hass.async_block_till_done()
-
         assert mock_config_entry.entry_id not in hass.data[DOMAIN]
+
+        await hass.async_block_till_done()
         assert f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}" not in hass_storage
         assert (
             f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}_{PENDING_RESET_STORAGE_SUFFIX}"
