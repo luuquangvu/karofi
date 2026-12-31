@@ -10,6 +10,7 @@ dev = [
   "aiousbwatcher",
   "bleak",
   "bleak-retry-connector",
+  "habluetooth",
   "interrogate",
   "orjson",
   "packaging",
@@ -67,6 +68,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+filterwarnings = ['error::DeprecationWarning:custom_components\.karofi(\.|$)']
 addopts = [
   "-p",
   "no:respx",

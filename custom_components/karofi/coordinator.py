@@ -31,8 +31,13 @@ from homeassistant.components.bluetooth import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import (
+    REQUEST_REFRESH_DEFAULT_COOLDOWN,
+    REQUEST_REFRESH_DEFAULT_IMMEDIATE,
+    DataUpdateCoordinator,
+)
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -44,6 +49,7 @@ from .const import (
     DEFAULT_FILTER_LIFETIME_DAYS,
     DEFAULT_SCAN_INTERVAL,
     DIRECT_TDS_RETURN_RESERVE_SECONDS,
+    DOMAIN,
     FILTER_DATA_STALE_AFTER_SECONDS,
     FULL_TELEMETRY_SCAN_INTERVAL,
     HYDROGEN_PAYLOAD_KEYS,
@@ -155,10 +161,18 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             name: Display name of the device.
         """
         masked_mac = hide_mac(mac_address)
+        # Share the coordinator's refresh lock with shutdown without accessing Core internals.
+        self._refresh_debouncer: Debouncer[Coroutine[object, object, None]] = Debouncer(
+            hass,
+            _LOGGER,
+            cooldown=REQUEST_REFRESH_DEFAULT_COOLDOWN,
+            immediate=REQUEST_REFRESH_DEFAULT_IMMEDIATE,
+        )
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
+            request_refresh_debouncer=self._refresh_debouncer,
             name=f"{name} ({masked_mac})",
             update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
         )
@@ -189,6 +203,8 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         self._telemetry_char_uuids: list[str] = []
         self._polls_since_full_scan = 0
         self._ble_lock = asyncio.Lock()
+        self._reset_lock = asyncio.Lock()
+        self._closing = False
         self._latest_advertisement_time: float | None = None
         self._debug_log_times: dict[str, float] = {}
         self._warning_log_times: dict[str, float] = {}
@@ -451,23 +467,35 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
                     hide_mac(address),
                 )
 
-    async def async_shutdown(self) -> None:
-        """Cancel pending diagnostics, flush storage, and shut down the coordinator."""
+    async def async_prepare_unload(self) -> None:
+        """Stop accepting resets and drain the active command and both storage writes."""
+        self._closing = True
         if self._unknown_payload_flush_handle is not None:
             self._unknown_payload_flush_handle.cancel()
             self._unknown_payload_flush_handle = None
         self._pending_unknown_payload_fields.clear()
+        # A poll may need Core to cancel it after platform unload. Drain only
+        # the reset that acquired the BLE session, never a waiter behind a poll.
+        await self._reset_lock.acquire()
+        self._reset_lock.release()
 
+    async def async_shutdown(self) -> None:
+        """Cancel pending diagnostics, flush storage, and shut down the coordinator."""
         # Stop new updates and wait for any in-flight refresh before flushing,
         # so it cannot schedule another delayed write afterward.
         await super().async_shutdown()
-        async with self._debounced_refresh.async_lock():
-            if not self._storage_ready:
-                return
-            if self._filter_dates_save_pending:
-                await self._async_save_filter_tracking()
-            if self._pending_reset_save_pending:
-                await self._async_save_pending_resets()
+        await self.async_prepare_unload()
+        async with self._refresh_debouncer.async_lock():
+            if self._storage_ready:
+                if self._filter_dates_save_pending:
+                    await self._async_save_filter_tracking()
+                if self._pending_reset_save_pending:
+                    await self._async_save_pending_resets()
+            # Removal must still find us while a manual refresh or its writes
+            # are pending. A late shutdown must not drop a replacement entry.
+            coordinators = self.hass.data.get(DOMAIN, {})
+            if coordinators.get(self.entry.entry_id) is self:
+                del coordinators[self.entry.entry_id]
 
     async def async_setup(self) -> None:
         """Restore filter tracking state and register Bluetooth signal tracking.
@@ -903,21 +931,6 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             )
 
     async def _async_send_reset_command(self, filter_index: int) -> bool:
-        """Send the BLE hardware reset command to the device.
-
-        Serializes with the polling session so a reset cannot race the regular
-        coordinator refresh for the device's BLE connection.
-
-        Args:
-            filter_index: 0-based integer index of the filter.
-
-        Returns:
-            True if command was successfully transmitted, False otherwise.
-        """
-        async with self._ble_lock:
-            return await self._async_send_reset_command_locked(filter_index)
-
-    async def _async_send_reset_command_locked(self, filter_index: int) -> bool:
         """Send the BLE hardware reset command while holding the session lock.
 
         Args:
@@ -1059,6 +1072,13 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
             _LOGGER.warning("Cannot reset invalid filter key: %s", filter_key)
             return
 
+        async with self._ble_lock, self._reset_lock:
+            if self._closing:
+                raise HomeAssistantError("Cannot reset a filter during shutdown")
+            await self._async_reset_filter_locked(filter_key, filter_index)
+
+    async def _async_reset_filter_locked(self, filter_key: str, filter_index: int) -> None:
+        """Keep the confirmed command and its persistent state in one reset operation."""
         if not await self._async_send_reset_command(filter_index):
             _LOGGER.warning(
                 "Hardware reset command failed for %s on device %s",
@@ -1097,7 +1117,8 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         # confirmation window while the device reports its old hours.
         await self._async_save_pending_resets()
         await self._async_save_filter_tracking()
-        self.async_set_updated_data(self.data)
+        if not self._closing:
+            self.async_set_updated_data(self.data)
 
     def _apply_filter_installation_date(
         self,
@@ -3878,7 +3899,7 @@ class KarofiDataCoordinator(DataUpdateCoordinator[KarofiData]):
         Args:
             raw_bytes: Payload bytes read from a characteristic or notification.
         """
-        if not _LOGGER.isEnabledFor(logging.DEBUG):
+        if self._closing or not _LOGGER.isEnabledFor(logging.DEBUG):
             return
 
         unknown_fields: dict[str, str] = {}

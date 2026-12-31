@@ -85,7 +85,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         True if integration unload succeeded.
     """
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        # Core bounds the wait for on-unload callbacks to 10s. A BLE reset can
+        # take longer, so finish its writes before Core can proceed to removal.
+        coordinator: KarofiDataCoordinator = hass.data[DOMAIN][entry.entry_id]
+        await coordinator.async_prepare_unload()
     return unload_ok
 
 
@@ -96,6 +99,11 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         hass: HomeAssistant instance.
         entry: Integration config entry being removed.
     """
+    # Core may remove an entry after a failed unload or while a manual refresh
+    # still holds the shutdown lock beyond Core's callback timeout.
+    coordinator: KarofiDataCoordinator | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        await coordinator.async_shutdown()
     await Store(hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}").async_remove()
     await Store(
         hass,

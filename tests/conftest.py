@@ -1,12 +1,16 @@
 """Fixtures and common test utilities for Karofi tests."""
 
-from unittest.mock import MagicMock
+from collections.abc import AsyncIterator
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bleak.backends.device import BLEDevice
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_MAC, CONF_NAME
+from homeassistant.core import HomeAssistant
 
 from custom_components.karofi.const import DOMAIN
+from custom_components.karofi.coordinator import KarofiDataCoordinator
 from tests.ha_test_harness import MockConfigEntry
 
 
@@ -36,6 +40,26 @@ def mock_config_entry() -> MockConfigEntry:
         unique_id="aa:bb:cc:11:22:33",
         entry_id="test_karofi_entry_id_1",
     )
+
+
+@pytest.fixture
+async def loaded_coordinator(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, enable_bluetooth: None
+) -> AsyncIterator[KarofiDataCoordinator]:
+    """Load all platforms in Vietnamese with a real Bluetooth manager and no GATT device."""
+    hass.config.language = "vi"
+    mock_config_entry.add_to_hass(hass)
+    entry_id = mock_config_entry.entry_id
+    with patch.object(KarofiDataCoordinator, "_get_ble_device", return_value=None) as lookup:
+        assert await hass.config_entries.async_setup(entry_id)
+        try:
+            await hass.async_block_till_done(wait_background_tasks=True)
+            lookup.assert_called()
+            yield hass.data[DOMAIN][entry_id]
+        finally:
+            if mock_config_entry.state is ConfigEntryState.LOADED:
+                assert await hass.config_entries.async_unload(entry_id)
+            await hass.async_block_till_done()
 
 
 @pytest.fixture
