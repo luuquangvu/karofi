@@ -15,6 +15,7 @@ from bleak.backends.service import BleakGATTServiceCollection
 from bleak.exc import BleakError
 from bluetooth_data_tools import monotonic_time_coarse
 from habluetooth import get_manager
+from habluetooth.const import UNAVAILABLE_TRACK_SECONDS
 from homeassistant.components.bluetooth import (
     BluetoothChange,
     BluetoothScanningMode,
@@ -29,6 +30,7 @@ from custom_components.karofi.const import (
     DEFAULT_FILTER_LIFETIME_DAYS,
     DEFAULT_NAME,
     DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
     FULL_TELEMETRY_SCAN_INTERVAL,
     MAX_FILTER_DAYS,
     MAX_FILTER_HOURS,
@@ -60,7 +62,7 @@ from custom_components.karofi.models import (
     PendingFilterReset,
     ResolvedGattTargets,
 )
-from tests.ha_test_harness import MockConfigEntry
+from tests.ha_test_harness import MockConfigEntry, async_fire_time_changed
 
 
 @pytest.fixture
@@ -461,8 +463,11 @@ async def test_coordinator_reset_filter(
         coordinator._update_single_filter_stage(0, 4320, 4320, telemetry_generation=3)
         assert "filter_1" not in coordinator._pending_filter_resets
         assert coordinator.data.filters["filter_1"].telemetry_synced is True
-        await coordinator._pending_reset_store._async_handle_write_data()
-        assert hass_storage[pending_key]["data"] == {}
+        assert "filter_1" in hass_storage[pending_key]["data"]
+
+    async_fire_time_changed(coordinator.hass, dt_util.utcnow() + timedelta(seconds=2))
+    await coordinator.hass.async_block_till_done()
+    assert hass_storage[pending_key]["data"] == {}
 
 
 async def test_coordinator_update_data_device_not_found(
@@ -879,23 +884,32 @@ async def test_coordinator_signal_strength_publishes_on_refresh(
 @pytest.mark.parametrize("address", ["AA:BB:CC:11:22:33", "aa:bb:cc:11:22:33"])
 @pytest.mark.parametrize("connectable", [True, False])
 async def test_coordinator_advertisement_rssi_lifecycle(
-    coordinator: KarofiDataCoordinator,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
     address: str,
     connectable: bool,
 ) -> None:
     """Receive unchanged advertisements, expire RSSI, recover, and unsubscribe.
 
     Args:
-        coordinator: Fixture providing KarofiDataCoordinator.
+        hass: Home Assistant test instance.
+        mock_config_entry: Entry loaded through the config entry manager.
         address: Address format reported by the scanner.
         connectable: Whether the scanner supports GATT connections.
     """
     manager = get_manager()
-    with patch(
-        "custom_components.karofi.coordinator.async_register_callback",
-        wraps=async_register_callback,
-    ) as mock_register:
-        await coordinator.async_setup()
+    mock_config_entry.add_to_hass(hass)
+    with (
+        patch(
+            "custom_components.karofi.coordinator.async_register_callback",
+            wraps=async_register_callback,
+        ) as mock_register,
+        patch.object(KarofiDataCoordinator, "_get_ble_device", return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator: KarofiDataCoordinator = hass.data[DOMAIN][mock_config_entry.entry_id]
+        coordinator.update_interval = None
         assert mock_register.call_count == 2
         for registration, candidate in zip(
             mock_register.call_args_list, coordinator._mac_candidates, strict=True
@@ -922,7 +936,16 @@ async def test_coordinator_advertisement_rssi_lifecycle(
         manager.scanner_adv_received(service_info)
         return service_info
 
-    with patch.object(coordinator, "async_update_listeners") as mock_update_listeners:
+    async def expire(info: BluetoothServiceInfoBleak) -> None:
+        """Age the monotonic reading and run the manager's scheduled expiry check."""
+        info.time -= 3600
+        deadline = dt_util.utcnow() + timedelta(seconds=UNAVAILABLE_TRACK_SECONDS)
+        async_fire_time_changed(hass, deadline)
+        await hass.async_block_till_done()
+
+    with patch.object(
+        coordinator, "async_update_listeners", wraps=coordinator.async_update_listeners
+    ) as mock_update_listeners:
         advertise(-90, "11:22:33:44:55:66")
         assert coordinator.data.signal_strength is None
         mock_update_listeners.assert_not_called()
@@ -948,11 +971,7 @@ async def test_coordinator_advertisement_rssi_lifecycle(
         mock_update_listeners.assert_called_once()
 
         mock_update_listeners.reset_mock()
-        service_info.time -= 3600
-        # Replace the scheduled check when invoking expiry directly.
-        if manager._cancel_unavailable_tracking is not None:
-            manager._cancel_unavailable_tracking.cancel()
-        manager._async_check_unavailable()
+        await expire(service_info)
         assert coordinator.data.signal_strength is None
         mock_update_listeners.assert_called_once()
 
@@ -965,13 +984,10 @@ async def test_coordinator_advertisement_rssi_lifecycle(
         assert coordinator.data.connected is False
         mock_update_listeners.assert_called_once()
 
-        await coordinator.entry._async_process_on_unload(coordinator.hass)
+        assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
         mock_update_listeners.reset_mock()
         service_info = advertise(-82)
-        service_info.time -= 3600
-        if manager._cancel_unavailable_tracking is not None:
-            manager._cancel_unavailable_tracking.cancel()
-        manager._async_check_unavailable()
+        await expire(service_info)
         assert coordinator.data.signal_strength == -71
         mock_update_listeners.assert_not_called()
 
@@ -2834,6 +2850,7 @@ async def test_coordinator_shutdown_serializes_in_flight_refresh_before_flush(
     coordinator: KarofiDataCoordinator,
     mock_config_entry: MockConfigEntry,
     hass_storage: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Flush delayed writes only after an in-flight refresh has finished.
 
@@ -2841,7 +2858,10 @@ async def test_coordinator_shutdown_serializes_in_flight_refresh_before_flush(
         coordinator: Fixture providing KarofiDataCoordinator.
         mock_config_entry: Fixture providing mock config entry.
         hass_storage: Fixture providing mock storage from test harness.
+        caplog: Enable diagnostics while the in-flight refresh completes.
     """
+    caplog.set_level(logging.DEBUG, logger="custom_components.karofi.coordinator")
+    coordinator._process_tds_payload(b'{"first_unknown":1}')
     coordinator._storage_ready = True
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
@@ -2850,7 +2870,7 @@ async def test_coordinator_shutdown_serializes_in_flight_refresh_before_flush(
         """Wait until the test releases the refresh, then update filter data."""
         refresh_started.set()
         await release_refresh.wait()
-        coordinator._process_tds_payload(b'{"iro_lTime":[4320]}')
+        coordinator._process_tds_payload(b'{"iro_lTime":[4320],"late_unknown":2}')
         return coordinator.data
 
     with patch.object(coordinator, "_async_update_data", new=_slow_update):
@@ -2866,8 +2886,9 @@ async def test_coordinator_shutdown_serializes_in_flight_refresh_before_flush(
         await shutdown_task
 
     storage_key = f"{STORAGE_KEY_PREFIX}_{mock_config_entry.entry_id}"
+    assert coordinator._unknown_payload_flush_handle is None
+    assert not coordinator._pending_unknown_payload_fields
     assert coordinator._filter_dates_save_pending is False
-    assert getattr(coordinator._store, "_delay_handle", None) is None
     assert hass_storage[storage_key]["data"] == coordinator.data.filter_reset_dates
     assert coordinator.data.filter_reset_dates
 
@@ -4348,11 +4369,11 @@ async def test_coordinator_serializes_poll_and_reset_sessions(
 
     with (
         patch.object(coordinator, "_async_update_data_locked", new=_fake_poll),
-        patch.object(coordinator, "_async_send_reset_command_locked", new=_fake_reset),
+        patch.object(coordinator, "_async_send_reset_command", new=_fake_reset),
     ):
         poll_task = asyncio.create_task(coordinator._async_update_data())
         await poll_started.wait()
-        reset_task = asyncio.create_task(coordinator._async_send_reset_command(0))
+        reset_task = asyncio.create_task(coordinator.async_reset_filter("filter_1"))
         await asyncio.sleep(0)
         assert not reset_started.is_set()
 

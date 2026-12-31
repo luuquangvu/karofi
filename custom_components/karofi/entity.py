@@ -12,6 +12,8 @@ from .coordinator import KarofiDataCoordinator
 from .util import normalize_mac
 
 
+# CoordinatorEntity.available is a property, while the platform classes inherit
+# Entity's cached_property. Use the common base so their descriptors stay compatible.
 class KarofiBaseEntity(BaseCoordinatorEntity[KarofiDataCoordinator]):
     """Base class for Karofi entities with common device info."""
 
@@ -51,18 +53,12 @@ class KarofiBaseEntity(BaseCoordinatorEntity[KarofiDataCoordinator]):
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Invalidate cached availability before publishing coordinator state."""
-        # Availability depends on both the manual _attr_available flag and the
-        # coordinator's last update result, so the cached value must be rebuilt
-        # on every coordinator notification.
+        """Refresh availability even if only the coordinator's success flag changed."""
         vars(self).pop("available", None)
         super()._handle_coordinator_update()
 
     async def async_update(self) -> None:
-        """Update the entity via the data coordinator.
-
-        Only used by the generic entity update service.
-        """
+        """Request a coordinator refresh for enabled entities on manual updates."""
         if not self.enabled:
             return
         await self.coordinator.async_request_refresh()
